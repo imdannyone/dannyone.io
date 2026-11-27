@@ -1042,6 +1042,23 @@ if (window.claude && typeof window.claude.use === "function"){
     r.onConnection(c => { connected = c; render(); }, () => { room = null; render(); });
     r.onPeers(ch => { peers = ch.peers.slice(); ch.left.forEach(p => smooth.delete(p.peer)); render(); }, () => { room = null; peers = []; render(); });
     push(); render(); }).catch(() => render());
+} else joinP2P();
+
+/* Standalone (dannyone.io): visitors connect to each other directly over WebRTC via Trystero.
+   Public Nostr relays only help browsers find each other; no account or server of our own. */
+async function joinP2P(){
+  try {
+    const { joinRoom } = await import("https://cdn.jsdelivr.net/npm/trystero@0.26.0/+esm");
+    const tr = joinRoom({ appId: "dannyone.io-988-cafe", relayConfig: { urls: ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net", "wss://nostr.mom", "wss://relay.snort.social"] } }, "cafe");
+    const act = tr.makeAction("me"), seen = new Map(); let mine = null;
+    const sync = () => { peers = [...seen].map(([peer, presence]) => ({ peer, kind: "viewer", presence })); render(); };
+    act.onMessage = (data, meta) => { const id = meta && typeof meta === "object" ? meta.peerId : meta;
+      if (typeof id !== "string" || !data || typeof data !== "object" || Array.isArray(data)) return; seen.set(id, data); sync(); };
+    tr.onPeerJoin = id => { if (mine) act.send(mine, { target: id }); };
+    tr.onPeerLeave = id => { seen.delete(id); smooth.delete(id); sync(); };
+    room = { presence(p){ mine = p; try { act.send(p); } catch(e){} return Promise.resolve(); } };
+    connected = true; push(); render();
+  } catch(e){ room = null; render(); }
 }
 })();
 </script>
