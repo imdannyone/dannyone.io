@@ -38,7 +38,7 @@ jobs:
             exit 0
           fi
           code=$(curl -sS -G "$GRAPH/$PAGE_ID" \
-            --data-urlencode "fields=instagram_business_account{username,followers_count}" \
+            --data-urlencode "fields=instagram_business_account{id,username,followers_count}" \
             --data-urlencode "access_token=$META_TOKEN" \
             -o reply.json -w "%{http_code}")
           if [ "$code" != "200" ]; then
@@ -54,10 +54,31 @@ jobs:
           if not isinstance(n, int):
               raise SystemExit("::error::No followers_count in the reply. Is the Instagram account linked to the Page, and does the token have instagram_basic?")
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"followers={n}\nusername={ig.get('username', '')}\n")
+              f.write(f"followers={n}\nusername={ig.get('username', '')}\nigid={ig.get('id', '')}\n")
           print("followers:", n)
           EOF
           rm -f reply.json
+          # Daily new followers for the last days (needs instagram_manage_insights). Optional.
+          igid=$(grep '^igid=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2)
+          if [ -n "$igid" ]; then
+            curl -sS -G "$GRAPH/$igid/insights" \
+              --data-urlencode "metric=follower_count" --data-urlencode "period=day" \
+              --data-urlencode "since=$(( $(date +%s) - 6*86400 ))" --data-urlencode "until=$(date +%s)" \
+              --data-urlencode "access_token=$META_TOKEN" -o insights.json || true
+            python3 - <<'EOF' || echo "::warning::No daily insights (instagram_manage_insights missing?)"
+          import json, datetime
+          d = json.load(open("insights.json"))
+          vals = d["data"][0]["values"]
+          out = {}
+          for v in vals:
+              end = datetime.datetime.fromisoformat(v["end_time"].replace("+0000", "+00:00"))
+              day = (end - datetime.timedelta(hours=1)).astimezone(datetime.timezone(datetime.timedelta(hours=8)))
+              out[day.strftime("%Y%m%d")] = int(v["value"])
+          json.dump(out, open("/tmp/gained.json", "w"))
+          print("daily new followers:", out)
+          EOF
+            rm -f insights.json
+          fi
 
       - name: Check out the data branch
         if: steps.read.outputs.skip != '1'
@@ -93,8 +114,17 @@ jobs:
           hist.append([now.isoformat().replace("+00:00", "Z"), n])
           cutoff = (now - datetime.timedelta(days=35)).isoformat().replace("+00:00", "Z")
           hist = [h for h in hist if h[0] >= cutoff]
+          gained = {k: v for k, v in (d.get("gained") or {}).items()}
+          try:
+              gained.update(json.load(open("/tmp/gained.json")))
+          except Exception:
+              pass
+          lost = dict(d.get("lost") or {})
+          oldest = (now - datetime.timedelta(days=35)).strftime("%Y%m%d")
+          gained = {k: v for k, v in gained.items() if k >= oldest}
+          lost = {k: v for k, v in lost.items() if k >= oldest}
           out = {"username": os.environ.get("USERNAME") or "dannyone", "followers": n,
-                 "updated": hist[-1][0], "history": hist}
+                 "updated": hist[-1][0], "history": hist, "gained": gained, "lost": lost}
           json.dump(out, open(path, "w"), separators=(",", ":"))
           EOF
           git add data/ig-followers.json
