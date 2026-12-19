@@ -1,0 +1,102 @@
+name: Instagram followers
+
+# Every hour, read @dannyone's follower count from the Instagram Graph API
+# and save it to data/ig-followers.json on the ig-data branch.
+# The iPhone widget reads that file. The site itself (main) is not touched.
+#
+# Needs one repository secret: META_TOKEN (a Meta system user token with
+# instagram_basic, pages_show_list and pages_read_engagement).
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ig-followers
+  cancel-in-progress: false
+
+env:
+  PAGE_ID: "240111626925"   # Facebook Page linked to @dannyone
+  GRAPH: "https://graph.facebook.com/v23.0"
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read follower count
+        id: read
+        env:
+          META_TOKEN: ${{ secrets.META_TOKEN }}
+        run: |
+          if [ -z "$META_TOKEN" ]; then
+            echo "::notice::META_TOKEN secret is not set yet. Skipping."
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          code=$(curl -sS -G "$GRAPH/$PAGE_ID" \
+            --data-urlencode "fields=instagram_business_account{username,followers_count}" \
+            --data-urlencode "access_token=$META_TOKEN" \
+            -o reply.json -w "%{http_code}")
+          if [ "$code" != "200" ]; then
+            echo "::error::Meta API answered HTTP $code"
+            python3 -c "import json;d=json.load(open('reply.json'));e=d.get('error',{});print(e.get('type'),e.get('code'),e.get('message'))" || true
+            exit 1
+          fi
+          python3 - <<'EOF'
+          import json, os
+          d = json.load(open("reply.json"))
+          ig = d.get("instagram_business_account") or {}
+          n = ig.get("followers_count")
+          if not isinstance(n, int):
+              raise SystemExit("::error::No followers_count in the reply. Is the Instagram account linked to the Page, and does the token have instagram_basic?")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"followers={n}\nusername={ig.get('username', '')}\n")
+          print("followers:", n)
+          EOF
+          rm -f reply.json
+
+      - name: Check out the data branch
+        if: steps.read.outputs.skip != '1'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Save to ig-data branch
+        if: steps.read.outputs.skip != '1'
+        env:
+          FOLLOWERS: ${{ steps.read.outputs.followers }}
+          USERNAME: ${{ steps.read.outputs.username }}
+        run: |
+          git config user.name "ig-followers bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch --depth 1 origin ig-data 2>/dev/null; then
+            git checkout -B ig-data FETCH_HEAD
+          else
+            git checkout --orphan ig-data
+            git rm -rf --quiet .
+          fi
+          mkdir -p data
+          python3 - <<'EOF'
+          import json, os, datetime
+          path = "data/ig-followers.json"
+          try:
+              d = json.load(open(path))
+          except Exception:
+              d = {"history": []}
+          now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+          n = int(os.environ["FOLLOWERS"])
+          hist = [h for h in d.get("history", []) if isinstance(h, list) and len(h) == 2]
+          hist.append([now.isoformat().replace("+00:00", "Z"), n])
+          cutoff = (now - datetime.timedelta(days=35)).isoformat().replace("+00:00", "Z")
+          hist = [h for h in hist if h[0] >= cutoff]
+          out = {"username": os.environ.get("USERNAME") or "dannyone", "followers": n,
+                 "updated": hist[-1][0], "history": hist}
+          json.dump(out, open(path, "w"), separators=(",", ":"))
+          EOF
+          git add data/ig-followers.json
+          git commit -q -m "Followers: $FOLLOWERS"
+          git push -q origin ig-data
